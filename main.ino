@@ -5,9 +5,9 @@
 #define DISP_CLK_PIN 2
 #define DISP_DIO_PIN 3
 // Button Pins
-#define BUTTON_LEFT_PIN 6
+#define BUTTON_RED_PIN 6
 #define BUTTON_RESET_PIN 5
-#define BUTTON_RIGHT_PIN 4
+#define BUTTON_YELLOW_PIN 4
 // Buzzer Pin
 #define BUZZER_PIN 11
 // Servo Pins
@@ -15,38 +15,51 @@
 #define SERVO_RIGHT_PIN 10
 
 /* SHAKE SETTINGS */
-const float CENTER = 180.0;
-const float NORMAL_AMP = 4.0; // degrees each side of center
-const float NORMAL_HZ = 2.0; // swings per second
+const float CENTER = 90;
+const float NORMAL_AMP = 8;       // degrees each side of center
+const float NORMAL_HZ  = 4;       // swings per second
 const unsigned long HOLD_MS = 150;  // shake keeps going this long after the last press/hold
+const unsigned long DETACH_DELAY_MS = 200; // time to return to center before detaching
+
 /* COMBO SETTINGS */
 const unsigned long COMBO_WINDOW = 1000;  // all 3 presses must happen within this time
+
 /* BEAM (servo + shake state) */
 struct Beam {
   Servo servo;
-  float offset = 0.0; // per-beam mounting offset from CENTER; does NOT affect individual beams
+  uint8_t pin = 0;
+  float offset = 0; // per-beam mounting offset from CENTER
   bool active = false;
   unsigned long startMs = 0;
   unsigned long durationMs = 0;
+  unsigned long detachAt = 0;
   float amplitude = 0;
   float freqHz = 0;
 };
 Beam leftBeam, rightBeam;
 
 void writeAngle(Beam &s, float angle) {
-  s.servo.write(angle);
+  s.servo.writeMicroseconds(544 + angle * (2400 - 544) / 180.0);
 }
 
 void stopBeam(Beam &s) {
   s.active = false;
   s.amplitude = 0;
   writeAngle(s, CENTER + s.offset);
-  //digitalWrite(_____, LOW);
+  if (!s.servo.attached()) {
+    s.servo.attach(s.pin);
+  }
+  s.detachAt = millis() + DETACH_DELAY_MS;
 }
 
 // start or extend an already running shake
 void shake(Beam &s, unsigned long durationMs, float amp, float hz) {
   unsigned long now = millis();
+  s.detachAt = 0; // cancel any pending detach
+  if (!s.servo.attached()) {
+    s.servo.attach(s.pin);
+  }
+
   if (!s.active) {
     s.active = true;
     s.startMs = now;
@@ -66,14 +79,19 @@ void shake(Beam &s, unsigned long durationMs, float amp, float hz) {
 
 // call every loop pass
 void updateServo(Beam &s) {
-  if (!s.active) return;
+  if (!s.active) {
+    if (s.detachAt > 0 && (long)(millis() - s.detachAt) >= 0) {
+      s.servo.detach();
+      s.detachAt = 0;
+    }
+    return;
+  }
   unsigned long elapsed = millis() - s.startMs;
   if (elapsed >= s.durationMs) {
     stopBeam(s);
     return;
   }
   float angle = CENTER + s.offset + s.amplitude * sin(2 * PI * s.freqHz * elapsed / 1000.0);
-
   writeAngle(s, angle);
 }
 
@@ -93,7 +111,7 @@ struct Button {
     return pressed;
   }
 };
-Button leftBtn, rightBtn, resetBtn;
+Button redBtn, yellowBtn, resetBtn;
 
 /* COMBOS */
 char comboBuf[3] = {0, 0, 0};
@@ -135,35 +153,50 @@ void resetGame() {
 
 void checkCombos() {
   if (state != PLAYING) return; // combos only during play
-  if (matchCombo("LLL")) { // the left's sabotage
+  if (matchCombo("LRL")) { // green-blue-green: big finale shake on both
+    state = FINALE;
+    clearCombo();
+  } else if (matchCombo("LLL")) { // the left's sabotage
     tone(BUZZER_PIN, 1000, 500);
-    shake(rightBeam, 1200, NORMAL_AMP+6, NORMAL_HZ+0.5); // original: 1200, 45, 9
+    shake(rightBeam, 1200, NORMAL_AMP, NORMAL_HZ); // original: 1200, 45, 9
     clearCombo();
   } else if (matchCombo("RRR")) { // the right's sabotage
     tone(BUZZER_PIN, 500, 500);
-    shake(leftBeam, 1200, NORMAL_AMP+6, NORMAL_HZ+0.5); // original: 1200, 45, 9
+    shake(leftBeam, 1200, NORMAL_AMP, NORMAL_HZ); // original: 1200, 45, 9
     clearCombo();
   }
 }
+
+void playGameOverTone() {
+  // Classic descending 3-note game-over sound
+  tone(BUZZER_PIN, 600, 200);
+  delay(220);
+  tone(BUZZER_PIN, 450, 200);
+  delay(220);
+  tone(BUZZER_PIN, 300, 500);
+  delay(520);
+  noTone(BUZZER_PIN);
+}
+
 
 /* ----------------------------------- SETUP ----------------------------------- */
 void setup() {
   Serial.begin(115200);
 
-  leftBtn.pin = BUTTON_LEFT_PIN;
-  rightBtn.pin = BUTTON_RIGHT_PIN;
+  redBtn.pin = BUTTON_RED_PIN;
+  yellowBtn.pin = BUTTON_YELLOW_PIN;
   resetBtn.pin = BUTTON_RESET_PIN;
-  pinMode(BUTTON_LEFT_PIN, INPUT_PULLUP);
-  pinMode(BUTTON_RIGHT_PIN, INPUT_PULLUP);
+  pinMode(BUTTON_RED_PIN, INPUT_PULLUP);
+  pinMode(BUTTON_YELLOW_PIN, INPUT_PULLUP);
   pinMode(BUTTON_RESET_PIN, INPUT_PULLUP);
 
   display.begin();
+  display.setBrightness(2);
 
-  // THIS ACTUALLY CHANGES THE OFFSET
-  leftBeam.offset = 0.0;
-  rightBeam.offset = 0.0;
-  leftBeam.servo.attach(SERVO_LEFT_PIN);
-  rightBeam.servo.attach(SERVO_RIGHT_PIN);
+  leftBeam.pin = SERVO_LEFT_PIN;
+  rightBeam.pin = SERVO_RIGHT_PIN;
+  leftBeam.offset = 90;
+  rightBeam.offset = 90;
 
   resetGame();
 }
@@ -175,14 +208,8 @@ void loop() {
   /* ---- buttons ---- */
   if (resetBtn.update(now)) resetGame();
 
-  if (leftBtn.update(now)) { pushPress('L'); checkCombos(); }
-  if (rightBtn.update(now))  { pushPress('R'); checkCombos(); }
-
-  if (state == PLAYING) {
-    // holding a button keeps its servo shaking
-    if (leftBtn.down) {shake(leftBeam,  HOLD_MS, NORMAL_AMP, NORMAL_HZ); }
-    if (rightBtn.down) { shake(rightBeam, HOLD_MS, NORMAL_AMP, NORMAL_HZ); }
-  }
+  if (redBtn.update(now)) { pushPress('L'); checkCombos(); }
+  if (yellowBtn.update(now))  { pushPress('R'); checkCombos(); }
 
   /* ---- countdown (non-blocking) ---- */
   if (state == PLAYING && now - previousMillis >= interval) {
@@ -192,15 +219,10 @@ void loop() {
       display.print(countdown);
     }
     if (countdown == 0) {
-      state = FINALE;
-      tone(BUZZER_PIN, 1500, 500);
-      delay(250);
-      tone(BUZZER_PIN, 1200, 500);
-      delay(250);
-      tone(BUZZER_PIN, 1000, 500);
-      delay(250);
-      shake(leftBeam, 3000, 4.0, 4);
-      shake(rightBeam, 3000, 4.0, 4);
+      state = GAME_OVER;
+      stopBeam(leftBeam);
+      stopBeam(rightBeam);
+      playGameOverTone();
     }
   }
 
@@ -215,5 +237,5 @@ void loop() {
   updateServo(leftBeam);
   updateServo(rightBeam);
 
-  delay(50); // maybe issue?
+  // delay(15);
 }
